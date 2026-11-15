@@ -1,0 +1,55 @@
+{
+  "name": "dsh-whale-ledger",
+  "version": "1.0.0",
+  "description": "鲸账 — 当前对话的 Token 用量与费用侧边栏（DSH Web 插件）",
+  "license": "MIT",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ]
+    }
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "harness",
+    "deepseek",
+    "token-usage",
+    "cost",
+    "sidebar"
+  ],
+  "author": "shyoka",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shyoka/whale-ledger.git"
+  },
+  "homepage": "https://github.com/shyoka/whale-ledger#readme",
+  "bugs": {
+    "url": "https://github.com/shyoka/whale-ledger/issues"
+  },
+  "scripts": {
+    "test": "node test/smoke.mjs"
+  }
+}
