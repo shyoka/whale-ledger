@@ -1,19 +1,24 @@
 /**
  * 鲸账 (Whale Ledger): the token-usage and cost sidebar for the Harness Web UI.
  *
- * Contributes three surfaces over the Session-scoped token projections the
- * harness already streams to the page (`contextPressure`, `contextBreakdown`,
- * `tokenUsage`, `sessionStats`, `modelSelection`):
+ * Contributes three surfaces over the Session-scoped projections the harness
+ * streams to the page (`contextPressure`, `contextBreakdown`, `tokenUsage`,
+ * `sessionStats`, `modelSelection`, and this bundle's own `whaleLedgerUsage`
+ * per-request facts):
  *
  * - a right-sidebar tab type (`token-usage`) holding the full readout, listed
  *   in the sidebar's Guide so it is discoverable without a shortcut;
  * - that tab's title chip, carrying the live context occupancy;
  * - a compact chip in the conversation header that opens the tab.
  *
- * Everything is read through the slot props the harness publishes
- * (`useProjection`); this module keeps no state of its own beyond UI state.
- * Cost is the one derived value: it prices the session's aggregate tokens with
- * the official DeepSeek price table (see `PRICING`).
+ * Cost is the one derived value. When the Host half's facts are present it is
+ * the exact bill: every request's own tokens, model and billing window, priced
+ * with the user's prices where they defined any and the official DeepSeek table
+ * otherwise. Without the facts it falls back to pricing the session's aggregate
+ * tokens as an off-peak-to-peak range.
+ *
+ * User prices live in the Host row's volatile `prices` configuration and are
+ * edited here through the harness's own settings form.
  */
 window.__ModuleLoader__.load({
   id: 'dsh-whale-ledger',
@@ -21,7 +26,7 @@ window.__ModuleLoader__.load({
     const React = require('react');
     const h = React.createElement;
 
-    /** Package id: this module's loader id and the tab type id. */
+    /** Package id: this module's loader id, the tab type id, and the Host row id. */
     const PACKAGE_ID = 'dsh-whale-ledger';
     /** Locale namespace owned by this plugin. */
     const NS = 'whaleLedger';
@@ -29,13 +34,19 @@ window.__ModuleLoader__.load({
     const KIND = 'token-usage';
     /** Style element identity, shared with the module controller's cleanup. */
     const STYLE_ID = `${PACKAGE_ID}/token-usage.css`;
+    /** Projection key the Host half publishes. */
+    const FACTS_KEY = 'whaleLedgerUsage';
+    /** Loader row id of the Host half; the settings namespace it serves. */
+    const SETTINGS_NS = `${PACKAGE_ID}-host`;
+    /** Stable empty map for the price rows read from settings. */
+    const NO_PRICES = Object.freeze({});
 
     /** Simplified Chinese dictionary (the key-set source of truth). */
     const zh = {
       'tab.title': '用量',
       'tab.titlePercent': '用量 {percent}%',
       'guide.title': '鲸账',
-      'guide.description': '当前对话的上下文占用与长度、缓存与输出 Token、按官网价目表估算的费用，以及轮次和耗时统计。',
+      'guide.description': '当前对话的上下文占用与长度、按实际请求计费的费用（可自定义价格）、缓存与输出 Token，以及轮次和耗时统计。',
       'header.label': '用量',
       'header.aria': 'Token 用量，打开侧边栏',
       'header.ariaPercent': 'Token 用量，上下文已用 {percent}%，打开侧边栏',
@@ -66,6 +77,37 @@ window.__ModuleLoader__.load({
       'cost.out': '输出',
       'cost.unit': '{tokens} tok · {price}/M',
       'cost.note': '按 deepseek 官网价目表估算；高峰时段（北京时间工作日 9–12 点、14–18 点，法定节假日除外）为 2 倍价；切换过模型时按最近一次请求的模型计价。',
+      'cost.fallback': 'Host 侧用量事实尚未就绪（重启 dsh web 后生效），暂按累计用量估算。',
+      'bill.title': '费用',
+      'bill.empty': '还没有可计价的请求。',
+      'bill.peak': '高峰',
+      'bill.offPeak': '空闲',
+      'bill.requests': '{count} 次请求',
+      'bill.unknownModel': '未知模型',
+      'bill.unpriced': '未计价',
+      'bill.unpricedNote': '另有 {tokens} tok 未计价：{models} 不在价目表里，可在下方「价格」中添加。',
+      'bill.note': '按每条请求的实际用量、模型与发起时间计费；高峰时段（北京时间工作日 9–12 点、14–18 点，法定节假日除外）按各模型的高峰倍数计价。',
+      'price.title': '价格',
+      'price.builtin': '内置价目（deepseek 官网空闲价，元/百万 tokens）',
+      'price.builtinRow': '{model} · 命中 {hit} / 未命中 {miss} / 输出 {out} · 高峰 ×{peak}',
+      'price.custom': '自定义价格',
+      'price.customHint': '按模型 id 匹配，可用 * 通配；填写后优先于内置价。单位：元/百万 tokens；高峰倍数填 1 表示不分峰谷。',
+      'price.model': '模型 id',
+      'price.modelPlaceholder': '如 *flash* 或 minimax-cn/MiniMax-M4',
+      'price.hit': '命中',
+      'price.miss': '未命中',
+      'price.out': '输出',
+      'price.peakFactor': '高峰倍数',
+      'price.remove': '删除这条价格',
+      'price.add': '添加模型',
+      'price.save': '保存',
+      'price.reset': '恢复默认',
+      'price.saving': '保存中…',
+      'price.saved': '已保存',
+      'price.failed': '保存失败，请检查数值后重试',
+      'price.invalid': '请填写模型 id 和不小于 0 的价格，高峰倍数不小于 1',
+      'price.unavailable': 'Host 侧设置不可用（重启 dsh web 或安装依赖后恢复），暂只能使用内置价目。',
+      'price.readonly': '当前 profile 不允许修改设置。',
       'activity.title': '运行统计',
       'activity.turns': '轮次',
       'activity.steps': '步骤',
@@ -75,6 +117,7 @@ window.__ModuleLoader__.load({
       'activity.speedValue': '{value} tok/s',
       'activity.empty': '还没有运行数据。',
       'value.none': '—',
+      'value.listSeparator': '、',
     };
 
     /** English dictionary, checked complete against the Chinese key set. */
@@ -82,7 +125,7 @@ window.__ModuleLoader__.load({
       'tab.title': 'Usage',
       'tab.titlePercent': 'Usage {percent}%',
       'guide.title': 'Whale Ledger',
-      'guide.description': 'Context occupancy and length, cached and output tokens, a cost estimate from the official price table, plus turns and timing for this conversation.',
+      'guide.description': 'Context occupancy and length, the exact per-request bill (with your own prices when you set them), cached and output tokens, plus turns and timing for this conversation.',
       'header.label': 'Usage',
       'header.aria': 'Token usage, open the sidebar',
       'header.ariaPercent': 'Token usage, {percent}% of the context used, open the sidebar',
@@ -113,6 +156,37 @@ window.__ModuleLoader__.load({
       'cost.out': 'Output',
       'cost.unit': '{tokens} tok · {price}/M',
       'cost.note': 'Estimated from the official DeepSeek price table; peak hours (weekdays 09:00–12:00 and 14:00–18:00 Beijing time, excluding Chinese public holidays) cost 2x. After a model switch the latest request\'s model prices the whole session.',
+      'cost.fallback': 'The Host-side usage facts are not ready yet (they arrive after a dsh web restart), so this is an estimate from the session totals.',
+      'bill.title': 'Cost',
+      'bill.empty': 'No billable requests yet.',
+      'bill.peak': 'peak',
+      'bill.offPeak': 'off-peak',
+      'bill.requests': '{count} requests',
+      'bill.unknownModel': 'unknown model',
+      'bill.unpriced': 'not priced',
+      'bill.unpricedNote': '{tokens} more tokens are not priced: {models} is not in the price table. Add it under "Prices" below.',
+      'bill.note': 'Billed from each request\'s own tokens, model and start time; peak hours (weekdays 09:00–12:00 and 14:00–18:00 Beijing time, excluding Chinese public holidays) use each model\'s peak multiplier.',
+      'price.title': 'Prices',
+      'price.builtin': 'Built-in table (DeepSeek off-peak list price, CNY per 1M tokens)',
+      'price.builtinRow': '{model} · hit {hit} / miss {miss} / out {out} · peak x{peak}',
+      'price.custom': 'Custom prices',
+      'price.customHint': 'Matched against the model id, `*` wildcards allowed; a match wins over the built-in table. CNY per 1M tokens; a peak multiplier of 1 means no peak pricing.',
+      'price.model': 'Model id',
+      'price.modelPlaceholder': 'e.g. *flash* or minimax-cn/MiniMax-M4',
+      'price.hit': 'Hit',
+      'price.miss': 'Miss',
+      'price.out': 'Out',
+      'price.peakFactor': 'Peak x',
+      'price.remove': 'Remove this price',
+      'price.add': 'Add model',
+      'price.save': 'Save',
+      'price.reset': 'Restore defaults',
+      'price.saving': 'Saving…',
+      'price.saved': 'Saved',
+      'price.failed': 'Save failed; check the values and try again',
+      'price.invalid': 'Enter a model id and prices of 0 or more; the peak multiplier is at least 1',
+      'price.unavailable': 'Host-side settings are unavailable (they return after a dsh web restart or once dependencies are installed), so only the built-in table applies.',
+      'price.readonly': 'This profile does not allow changing settings.',
       'activity.title': 'Activity',
       'activity.turns': 'Turns',
       'activity.steps': 'Steps',
@@ -122,6 +196,7 @@ window.__ModuleLoader__.load({
       'activity.speedValue': '{value} tok/s',
       'activity.empty': 'No activity data yet.',
       'value.none': '—',
+      'value.listSeparator': ', ',
     };
 
     /**
@@ -176,9 +251,10 @@ window.__ModuleLoader__.load({
       'width:42px;text-align:right;white-space:nowrap}',
       '.dtu_rows{display:flex;flex-direction:column;margin:0;padding:0}',
       '.dtu_row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:2px 0}',
-      '.dtu_row dt{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px}',
+      '.dtu_row dt{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;min-width:0;',
+      'overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
       '.dtu_row dd{margin:0;color:var(--dsw-alias-label-primary);font-variant-numeric:tabular-nums;',
-      'font-size:12px;line-height:18px;white-space:nowrap}',
+      'font-size:12px;line-height:18px;white-space:nowrap;flex:none}',
       '.dtu_separator{height:1px;background:var(--dsw-alias-border-l2);margin:4px 0}',
       '.dtu_cost{color:var(--dsw-alias-label-primary);font-size:18px;line-height:24px;font-weight:500;',
       'font-variant-numeric:tabular-nums;white-space:nowrap}',
@@ -186,6 +262,30 @@ window.__ModuleLoader__.load({
       'font-variant-numeric:tabular-nums;white-space:nowrap}',
       '.dtu_costHead{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}',
       '.dtu_note{margin:0;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px}',
+      '.dtu_subhead{margin:0;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;',
+      'font-weight:500}',
+      '.dtu_priceItem{display:flex;flex-direction:column;gap:4px;padding:8px;border:.5px solid',
+      ' var(--dsw-alias-border-l4);border-radius:8px;min-width:0}',
+      '.dtu_priceItemHead{display:flex;align-items:center;gap:4px;min-width:0}',
+      '.dtu_priceFields{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px}',
+      '.dtu_field{display:flex;flex-direction:column;gap:2px;min-width:0}',
+      '.dtu_fieldLabel{color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:14px;',
+      'overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '.dtu_input{box-sizing:border-box;width:100%;min-width:0;height:26px;padding:0 6px;',
+      'border:.5px solid var(--dsw-alias-border-l3);border-radius:7px;background:0 0;',
+      'color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;font-variant-numeric:tabular-nums}',
+      '.dtu_input::placeholder{color:var(--dsw-alias-label-tertiary)}',
+      '.dtu_input:focus-visible,.dtu_btn:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);',
+      'outline-offset:1px}',
+      '.dtu_actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}',
+      '.dtu_btn{height:26px;padding:0 10px;border:.5px solid var(--dsw-alias-border-l3);border-radius:999px;',
+      'background:0 0;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;cursor:pointer;flex:none}',
+      '@media (hover:hover){.dtu_btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}}',
+      '.dtu_btn:disabled{opacity:.5;cursor:default}',
+      '.dtu_btnIcon{width:26px;padding:0;line-height:1}',
+      '.dtu_status{color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px}',
+      '.dtu_status[data-tone=error]{color:var(--dsw-alias-state-error-primary)}',
+      '.dtu_status[data-tone=ok]{color:var(--dsw-alias-state-success-primary)}',
     ].join('');
 
     /** Ring geometry: 14px viewBox, 2px stroke. */
@@ -196,7 +296,7 @@ window.__ModuleLoader__.load({
      * Official DeepSeek price table, per 1M tokens, off-peak list price.
      *
      * Source: https://api-docs.deepseek.com/zh-cn/quick_start/pricing
-     * (fetched 2026-11-15). `deepseek-flash` is served by
+     * (re-checked 2026-12-12). `deepseek-flash` is served by
      * DeepSeek-V4.1-Flash-1017 and also bills under its legacy
      * `deepseek-v4-flash*` names; `peakFactor` is the published peak-hour
      * multiplier. Update this table when the docs change.
@@ -205,10 +305,12 @@ window.__ModuleLoader__.load({
       peakFactor: 2,
       tiers: {
         flash: {
+          label: 'deepseek-flash',
           cny: { hit: 0.02, miss: 1, out: 4 },
           usd: { hit: 0.003, miss: 0.15, out: 0.6 },
         },
         pro: {
+          label: 'deepseek-v4-pro',
           cny: { hit: 0.15, miss: 4.5, out: 13.5 },
           usd: { hit: 0.022, miss: 0.66, out: 1.98 },
         },
@@ -262,6 +364,61 @@ window.__ModuleLoader__.load({
       if (id.includes('pro')) return 'pro';
       if (id.includes('flash')) return 'flash';
       return undefined;
+    }
+
+    /**
+     * Whether a user price pattern names a model id. `*` is a wildcard.
+     * @param pattern - user-entered model id or pattern.
+     * @param model - routed model id.
+     * @returns true when the pattern matches.
+     */
+    function matchModel(pattern, model) {
+      const wanted = pattern.trim().toLowerCase();
+      const id = model.toLowerCase();
+      if (!wanted.includes('*')) return wanted === id;
+      const source = wanted.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+      return new RegExp(`^${source}$`).test(id);
+    }
+
+    /**
+     * Whether one user price row is usable.
+     * @param pattern - model id (or `*` pattern) it is stored under.
+     * @param entry - its rates.
+     * @returns true when every rate is a finite number in range.
+     */
+    function usablePrice(pattern, entry) {
+      if (typeof pattern !== 'string' || pattern.trim() === '') return false;
+      if (entry === null || typeof entry !== 'object') return false;
+      const rates = [entry.hit, entry.miss, entry.out];
+      if (rates.some((rate) => typeof rate !== 'number' || !Number.isFinite(rate) || rate < 0)) return false;
+      return entry.peakFactor === undefined
+        || (typeof entry.peakFactor === 'number' && Number.isFinite(entry.peakFactor) && entry.peakFactor >= 1);
+    }
+
+    /**
+     * The price that applies to one model: the first matching user row, then
+     * the built-in DeepSeek tier.
+     * @param model - routed model id.
+     * @param customPrices - user rows from the Host configuration.
+     * @returns the price, or null when nothing prices the model.
+     */
+    function resolvePrice(model, customPrices) {
+      if (typeof model === 'string' && customPrices !== null && typeof customPrices === 'object') {
+        for (const [pattern, entry] of Object.entries(customPrices)) {
+          if (usablePrice(pattern, entry) && matchModel(pattern, model)) {
+            return {
+              source: 'custom',
+              cny: { hit: entry.hit, miss: entry.miss, out: entry.out },
+              usd: null,
+              peakFactor: entry.peakFactor ?? 1,
+            };
+          }
+        }
+      }
+      const tier = tierOf(model);
+      if (tier === undefined) return null;
+      const price = PRICING.tiers[tier];
+      return { source: 'builtin', cny: price.cny, usd: price.usd, peakFactor: PRICING.peakFactor };
     }
 
     /**
@@ -363,7 +520,7 @@ window.__ModuleLoader__.load({
     /** One definition-list row. */
     function row(key, label, value) {
       return h('div', { className: 'dtu_row', key }, [
-        h('dt', { key: 'label' }, label),
+        h('dt', { key: 'label', title: label }, label),
         h('dd', { key: 'value' }, value),
       ]);
     }
@@ -450,18 +607,16 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * The cost card: the session's tokens priced with the official table.
-     *
-     * Only aggregate usage is available on the client, so the amount covers the
-     * off-peak list price and its peak-hour double as a range instead of
-     * guessing when each request was billed.
+     * The fallback cost card: the session's aggregate tokens priced with the
+     * built-in table as an off-peak-to-peak range, because the Host half's
+     * per-request facts are not available.
      *
      * @param usage - `tokenUsage` projection value.
      * @param selection - `modelSelection` projection value.
      * @param t - locale seat.
      * @returns the card element.
      */
-    function costCard(usage, selection, t) {
+    function estimateCostCard(usage, selection, t) {
       const selectionValue = selection === undefined || selection === null ? null : (selection.lastUsed ?? selection.next ?? null);
       const tier = selectionValue === null ? undefined : tierOf(selectionValue.model);
       if (usage === undefined) return card('cost', t('cost.title'), [], t('cost.empty'));
@@ -496,7 +651,307 @@ window.__ModuleLoader__.load({
         h('div', { key: 'separator', className: 'dtu_separator' }),
         h('dl', { key: 'rows', className: 'dtu_rows' }, rows),
         h('p', { key: 'note', className: 'dtu_note' }, t('cost.note')),
+        h('p', { key: 'fallback', className: 'dtu_note' }, t('cost.fallback')),
       ]);
+    }
+
+    /**
+     * The bill: every request's own tokens, model and billing window, priced
+     * with the user's prices where they defined any.
+     *
+     * @param facts - `whaleLedgerUsage` projection value.
+     * @param customPrices - user price rows from the Host configuration.
+     * @param t - locale seat.
+     * @returns the card element.
+     */
+    function billCard(facts, customPrices, t) {
+      const groups = Array.isArray(facts.groups) ? facts.groups : [];
+      if (groups.length === 0) return card('bill', t('bill.title'), [], t('bill.empty'));
+      const requests = typeof facts.requests === 'number'
+        ? facts.requests
+        : groups.reduce((total, group) => total + group.requests, 0);
+      let total = 0;
+      let totalUsd = 0;
+      let builtinOnly = true;
+      let unpricedTokens = 0;
+      const unpricedModels = new Set();
+      const rows = groups.map((group, index) => {
+        const model = typeof group.model === 'string' ? group.model : null;
+        const label = `${model ?? t('bill.unknownModel')} · ${group.peak ? t('bill.peak') : t('bill.offPeak')} · ${t('bill.requests', { count: group.requests })}`;
+        const tokens = group.hit + group.miss + group.out;
+        const price = resolvePrice(model, customPrices);
+        if (price === null) {
+          builtinOnly = false;
+          unpricedTokens += tokens;
+          unpricedModels.add(model ?? t('bill.unknownModel'));
+          return row(`group-${index}`, label, `${compact(tokens)} tok · ${t('bill.unpriced')}`);
+        }
+        const factor = group.peak ? price.peakFactor : 1;
+        const amount = costOf(group, price.cny, factor);
+        total += amount;
+        if (price.source === 'builtin') totalUsd += costOf(group, price.usd, factor);
+        else builtinOnly = false;
+        return row(`group-${index}`, label, `${compact(tokens)} tok · ${money(amount, '¥')}`);
+      });
+      const body = [
+        h('div', { key: 'head', className: 'dtu_costHead' }, [
+          h('span', { key: 'cny', className: 'dtu_cost' }, money(total, '¥')),
+          h('span', { key: 'hint', className: 'dtu_costAlt' }, t('bill.requests', { count: requests })),
+        ]),
+      ];
+      if (builtinOnly && total > 0) {
+        body.push(h('span', { key: 'usd', className: 'dtu_costAlt' }, money(totalUsd, '$')));
+      }
+      if (unpricedTokens > 0) {
+        body.push(h('p', {
+          key: 'unpriced',
+          className: 'dtu_note',
+        }, t('bill.unpricedNote', { tokens: compact(unpricedTokens), models: [...unpricedModels].join(t('value.listSeparator')) })));
+      }
+      body.push(
+        h('div', { key: 'separator', className: 'dtu_separator' }),
+        h('dl', { key: 'rows', className: 'dtu_rows' }, rows),
+        h('p', { key: 'note', className: 'dtu_note' }, t('bill.note')),
+      );
+      return card('bill', t('bill.title'), body);
+    }
+
+    /** Draft row ids only need to be unique inside one editor. */
+    let draftSequence = 0;
+
+    /**
+     * The configured prices as editable drafts, in configuration order.
+     * @param prices - model-id keyed price map from the Host configuration.
+     * @returns one draft per row.
+     */
+    function toDrafts(prices) {
+      if (prices === null || typeof prices !== 'object' || Array.isArray(prices)) return [];
+      return Object.entries(prices).map(([model, entry]) => ({
+        id: `saved:${model}`,
+        model,
+        hit: String(entry?.hit ?? ''),
+        miss: String(entry?.miss ?? ''),
+        out: String(entry?.out ?? ''),
+        peakFactor: String(entry?.peakFactor ?? 1),
+      }));
+    }
+
+    /**
+     * Drafts as the model-id keyed map the Host schema accepts.
+     * @param drafts - editor rows.
+     * @returns the map, or null when one row is unusable or a model repeats.
+     */
+    function fromDrafts(drafts) {
+      const prices = {};
+      for (const draft of drafts) {
+        const model = draft.model.trim();
+        const hit = Number(draft.hit);
+        const miss = Number(draft.miss);
+        const out = Number(draft.out);
+        const peakFactor = draft.peakFactor.trim() === '' ? 1 : Number(draft.peakFactor);
+        if (model === '' || draft.hit.trim() === '' || draft.miss.trim() === '' || draft.out.trim() === '') return null;
+        if (![hit, miss, out, peakFactor].every((value) => Number.isFinite(value))) return null;
+        if (Object.hasOwn(prices, model)) return null;
+        if (!usablePrice(model, { hit, miss, out, peakFactor })) return null;
+        prices[model] = { hit, miss, out, peakFactor };
+      }
+      return prices;
+    }
+
+    /**
+     * The settings-form operations that turn one price map into another. Each
+     * entry is addressed by its own key, which is what the form accepts inside
+     * a volatile map (whole-value sets are not addressable).
+     *
+     * @param saved - the price map currently stored.
+     * @param next - the price map the editor holds.
+     * @returns ordered set/unset operations.
+     */
+    function priceOps(saved, next) {
+      const ops = [];
+      for (const [model, row] of Object.entries(next)) {
+        const before = saved[model];
+        if (before !== undefined
+          && before.hit === row.hit && before.miss === row.miss && before.out === row.out
+          && (before.peakFactor ?? 1) === (row.peakFactor ?? 1)) continue;
+        ops.push({ op: 'set', path: ['prices', model], value: row });
+      }
+      for (const model of Object.keys(saved)) {
+        if (!Object.hasOwn(next, model)) ops.push({ op: 'unset', path: ['prices', model] });
+      }
+      return ops;
+    }
+
+    /** One labelled number field of a price row. */
+    function priceField(draft, field, label, onChange) {
+      return h('label', { key: field, className: 'dtu_field' }, [
+        h('span', { key: 'label', className: 'dtu_fieldLabel' }, label),
+        h('input', {
+          key: 'input',
+          className: 'dtu_input',
+          type: 'number',
+          min: field === 'peakFactor' ? 1 : 0,
+          step: 'any',
+          inputMode: 'decimal',
+          value: draft[field],
+          onChange: (event) => onChange(draft.id, field, event.target.value),
+        }),
+      ]);
+    }
+
+    /**
+     * The price card: the built-in table, and the user's own rows when the
+     * Host row's settings are reachable.
+     *
+     * @param props - settings snapshot, form controller, and locale seat.
+     * @returns the card element.
+     */
+    function PriceCard({ pricing, priceForm, t }) {
+      const saved = pricing.value?.prices !== null && typeof pricing.value?.prices === 'object' && !Array.isArray(pricing.value.prices)
+        ? pricing.value.prices
+        : NO_PRICES;
+      const editable = priceForm !== null && pricing.status !== 'unavailable' && pricing.status !== 'loading' && pricing.writable !== false;
+      const [drafts, setDrafts] = React.useState(() => toDrafts(saved));
+      const [dirty, setDirty] = React.useState(false);
+      const [status, setStatus] = React.useState('idle');
+      const stored = JSON.stringify(saved);
+      React.useEffect(() => {
+        if (!dirty) setDrafts(toDrafts(saved));
+      }, [stored, dirty]);
+
+      const change = (id, field, value) => {
+        setDirty(true);
+        setStatus('idle');
+        setDrafts((current) => current.map((draft) => (draft.id === id ? { ...draft, [field]: value } : draft)));
+      };
+      const add = () => {
+        setDirty(true);
+        setStatus('idle');
+        setDrafts((current) => [...current, { id: `new:${draftSequence += 1}`, model: '', hit: '', miss: '', out: '', peakFactor: '1' }]);
+      };
+      const remove = (id) => {
+        setDirty(true);
+        setStatus('idle');
+        setDrafts((current) => current.filter((draft) => draft.id !== id));
+      };
+      const write = (operation) => {
+        setStatus('saving');
+        Promise.resolve(operation()).then((ok) => {
+          if (ok) {
+            setDirty(false);
+            setStatus('saved');
+          } else setStatus('failed');
+        }, () => setStatus('failed'));
+      };
+      const save = () => {
+        const next = fromDrafts(drafts);
+        if (next === null) {
+          setStatus('invalid');
+          return;
+        }
+        const ops = priceOps(saved, next);
+        if (ops.length === 0) {
+          setDirty(false);
+          setStatus('saved');
+          return;
+        }
+        write(() => priceForm.mutate(ops));
+      };
+      const reset = () => {
+        const ops = Object.keys(saved).map((model) => ({ op: 'unset', path: ['prices', model] }));
+        if (ops.length === 0) return;
+        write(() => priceForm.mutate(ops));
+      };
+
+      const builtin = Object.values(PRICING.tiers).map((tier) => h('p', {
+        key: tier.label,
+        className: 'dtu_note',
+      }, t('price.builtinRow', {
+        model: tier.label,
+        hit: tier.cny.hit,
+        miss: tier.cny.miss,
+        out: tier.cny.out,
+        peak: PRICING.peakFactor,
+      })));
+
+      const body = [
+        h('p', { key: 'builtinLabel', className: 'dtu_subhead' }, t('price.builtin')),
+        ...builtin,
+      ];
+      if (priceForm === null || pricing.status === 'unavailable') {
+        body.push(h('p', { key: 'unavailable', className: 'dtu_note' }, t('price.unavailable')));
+      } else if (pricing.writable === false) {
+        body.push(h('p', { key: 'readonly', className: 'dtu_note' }, t('price.readonly')));
+      } else {
+        body.push(
+          h('div', { key: 'separator', className: 'dtu_separator' }),
+          h('p', { key: 'customLabel', className: 'dtu_subhead' }, t('price.custom')),
+          h('p', { key: 'customHint', className: 'dtu_note' }, t('price.customHint')),
+          ...drafts.map((draft) => h('div', { key: draft.id, className: 'dtu_priceItem' }, [
+            h('div', { key: 'head', className: 'dtu_priceItemHead' }, [
+              h('input', {
+                key: 'model',
+                className: 'dtu_input',
+                type: 'text',
+                value: draft.model,
+                placeholder: t('price.modelPlaceholder'),
+                'aria-label': t('price.model'),
+                disabled: !editable,
+                onChange: (event) => change(draft.id, 'model', event.target.value),
+              }),
+              h('button', {
+                key: 'remove',
+                type: 'button',
+                className: 'dtu_btn dtu_btnIcon',
+                'aria-label': t('price.remove'),
+                title: t('price.remove'),
+                disabled: !editable,
+                onClick: () => remove(draft.id),
+              }, '×'),
+            ]),
+            h('div', { key: 'fields', className: 'dtu_priceFields' }, [
+              priceField(draft, 'hit', t('price.hit'), change),
+              priceField(draft, 'miss', t('price.miss'), change),
+              priceField(draft, 'out', t('price.out'), change),
+              priceField(draft, 'peakFactor', t('price.peakFactor'), change),
+            ]),
+          ])),
+          h('div', { key: 'actions', className: 'dtu_actions' }, [
+            h('button', {
+              key: 'add',
+              type: 'button',
+              className: 'dtu_btn',
+              disabled: !editable,
+              onClick: add,
+            }, t('price.add')),
+            h('button', {
+              key: 'save',
+              type: 'button',
+              className: 'dtu_btn',
+              disabled: !editable || status === 'saving',
+              onClick: save,
+            }, t('price.save')),
+            h('button', {
+              key: 'reset',
+              type: 'button',
+              className: 'dtu_btn',
+              disabled: !editable || status === 'saving' || Object.keys(saved).length === 0,
+              onClick: reset,
+            }, t('price.reset')),
+            h('span', {
+              key: 'status',
+              className: 'dtu_status',
+              'data-tone': status === 'failed' || status === 'invalid' ? 'error' : status === 'saved' ? 'ok' : undefined,
+              role: status === 'failed' || status === 'invalid' ? 'alert' : undefined,
+            }, status === 'saving' ? t('price.saving')
+              : status === 'saved' ? t('price.saved')
+                : status === 'failed' ? t('price.failed')
+                  : status === 'invalid' ? t('price.invalid')
+                    : ''),
+          ]),
+        );
+      }
+      return card('prices', t('price.title'), body);
     }
 
     /**
@@ -548,20 +1003,31 @@ window.__ModuleLoader__.load({
 
     /**
      * The right-sidebar tab body: every surface of the current Session's usage.
-     * @param props - standard Session slot props.
+     * @param props - standard Session slot props plus the price settings.
      * @returns the tab page.
      */
-    function UsageTab({ useProjection, t }) {
+    function UsageTab({ useProjection, usePricing, priceForm, t }) {
       const pressure = useProjection('contextPressure');
       const breakdown = useProjection('contextBreakdown');
       const usage = useProjection('tokenUsage');
       const selection = useProjection('modelSelection');
       const stats = useProjection('sessionStats');
+      const facts = useProjection(FACTS_KEY);
+      const pricing = usePricing((snapshot) => snapshot);
       const context = occupancy(pressure);
-      return h('div', { className: 'dtu_page', 'data-token-usage-page': true }, [
+      const configured = pricing?.value?.prices;
+      const customPrices = configured !== null && typeof configured === 'object' && !Array.isArray(configured)
+        ? configured
+        : NO_PRICES;
+      return h('div', {
+        className: 'dtu_page',
+        'data-token-usage-page': true,
+        'data-ledger-cost': facts === undefined ? 'estimate' : 'facts',
+      }, [
         h('div', { key: 'scroll', className: 'dtu_scroll' }, [
           contextCard(context, breakdown, t),
-          costCard(usage, selection, t),
+          facts === undefined ? estimateCostCard(usage, selection, t) : billCard(facts, customPrices, t),
+          h(PriceCard, { key: 'prices', pricing: pricing ?? PRICING_UNAVAILABLE, priceForm, t }),
           totalsCard(usage, t),
           activityCard(stats, t),
         ]),
@@ -604,6 +1070,9 @@ window.__ModuleLoader__.load({
       }, [h(Ring, { key: 'ring', percent, size: 14 }), h('span', { key: 'label', className: 'dtu_chipLabel' }, label)]);
     }
 
+    /** What the price card sees when the harness serves no settings form. */
+    const PRICING_UNAVAILABLE = Object.freeze({ status: 'unavailable', value: undefined, writable: false });
+
     /**
      * Install the dictionaries, styles, tab type, and the two entry points.
      * @param ctx - Client Cordis context.
@@ -627,6 +1096,30 @@ window.__ModuleLoader__.load({
         };
       }, `${PACKAGE_ID}: styles`);
 
+      /**
+       * The Host row's settings form, or null when the harness serves none.
+       * Resolved lazily because the settings plugin may activate after this one.
+       */
+      let priceForm;
+      const priceSettings = () => {
+        if (priceForm !== undefined) return priceForm;
+        const forms = ctx.get('configForms');
+        if (forms === undefined || typeof forms.get !== 'function') return null;
+        try {
+          priceForm = forms.get(SETTINGS_NS);
+        } catch (error) {
+          console.error('[dsh-whale-ledger] reading the price settings failed:', error);
+          priceForm = undefined;
+          return null;
+        }
+        return priceForm;
+      };
+      /** Stable observable for the injected `usePricing` hook. */
+      const pricingSource = {
+        getSnapshot: () => priceSettings()?.getSnapshot() ?? PRICING_UNAVAILABLE,
+        subscribe: (listener) => priceSettings()?.subscribe(listener) ?? (() => {}),
+      };
+
       ctx.effect(() => ctx.sidebarRightTabs.register({
         id: PACKAGE_ID,
         kind: KIND,
@@ -644,6 +1137,7 @@ window.__ModuleLoader__.load({
         name: 'sidebar.right.pane.tab',
         key: PACKAGE_ID,
         locale: NS,
+        inject: () => ({ hooks: { pricing: pricingSource }, priceForm: priceSettings() }),
       }, UsageTab)), `${PACKAGE_ID}: tab body`);
 
       ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab.title', () => ctx.slots.register({

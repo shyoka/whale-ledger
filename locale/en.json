@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Whale Ledger",
-    "description": "Adds a Usage tab to the right sidebar showing the current conversation's context occupancy and length, cached and output tokens, a cost estimate from the official DeepSeek price table, turns and timing, plus a compact readout in the conversation header."
+    "description": "Adds a Usage tab to the right sidebar: context occupancy and length, a bill computed from each request's own tokens, model and billing window (with your own prices when you set them), cached and output tokens, turns and timing, plus a compact readout in the conversation header."
   }
 }

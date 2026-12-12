@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 /**
- * 鲸账 smoke test: load the Client module with stubbed browser globals and
- * React, run its registration, then render every surface once with plausible
- * projection values.
+ * 鲸账 client smoke test: load the browser module with stubbed browser globals
+ * and a tiny React runtime, then render every surface and drive the price
+ * editor like a user.
  *
- * It proves the module parses, registers all five contributions, and that the
- * render paths and cost arithmetic hold — it is not a visual check.
+ * It proves the module parses, registers all five contributions, that the bill
+ * arithmetic holds, and which settings operations the editor sends — it is not
+ * a visual check.
  *
  *   node test/smoke.mjs
  */
@@ -29,18 +30,75 @@ globalThis.document = {
 // eslint-disable-next-line no-new-func -- the module registers itself on window
 new Function(source)();
 
-/** Minimal React stand-in: createElement suffices for the pure components used here. */
-const React = {
-  Fragment: Symbol('Fragment'),
-  createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
-  useState: (initial) => [initial, () => {}],
-};
+/** Minimal React runtime: element trees plus the two hooks the editor uses. */
+function createRuntime() {
+  const hooks = [];
+  const effects = [];
+  let cursor = 0;
+  const React = {
+    Fragment: Symbol('Fragment'),
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+    useState: (initial) => {
+      const slot = cursor;
+      cursor += 1;
+      if (!(slot in hooks)) hooks[slot] = typeof initial === 'function' ? initial() : initial;
+      return [hooks[slot], (next) => {
+        hooks[slot] = typeof next === 'function' ? next(hooks[slot]) : next;
+      }];
+    },
+    useEffect: (fn) => { effects.push(fn); },
+  };
+  return {
+    React,
+    /** Drop hook memory; a new card mount starts from its initial state. */
+    reset() {
+      hooks.length = 0;
+      effects.length = 0;
+    },
+    render(Component, props) {
+      cursor = 0;
+      effects.length = 0;
+      const tree = Component(props);
+      for (const effect of effects.splice(0)) effect();
+      return tree;
+    },
+  };
+}
+
+const runtime = createRuntime();
 const module = registration.factory((specifier) => {
-  if (specifier === 'react') return React;
+  if (specifier === 'react') return runtime.React;
   throw new Error(`unexpected require: ${specifier}`);
 });
 assert.equal(typeof module.apply, 'function', 'module exports apply');
 assert.deepEqual(module.inject, ['slots', 'locale', 'sidebarRight', 'sidebarRightTabs']);
+
+/**
+ * The fake settings form the client resolves once and then keeps reading. Its
+ * snapshot is swapped per scenario, the way the real mirror republishes one.
+ */
+const form = (() => {
+  let snapshot = { status: 'ready', value: { prices: {} }, writable: true, revision: 0 };
+  const writes = [];
+  return {
+    writes,
+    getSnapshot: () => snapshot,
+    subscribe: () => () => {},
+    show: ({ status = 'ready', writable = true, prices = {} } = {}) => {
+      snapshot = { status, value: status === 'ready' ? { prices } : undefined, writable, revision: snapshot.revision + 1 };
+    },
+    mutate: (ops) => {
+      writes.push(ops);
+      const prices = { ...snapshot.value?.prices };
+      for (const op of ops) {
+        if (op.op === 'set') prices[op.path[1]] = op.value;
+        else delete prices[op.path[1]];
+      }
+      snapshot = { ...snapshot, value: { prices }, revision: snapshot.revision + 1 };
+      return Promise.resolve(true);
+    },
+  };
+})();
 
 const surfaces = new Map();
 const tabTypes = [];
@@ -52,14 +110,16 @@ const ctx = {
       assert.equal(ns, 'whaleLedger');
       assert.deepEqual(Object.keys(dicts).sort(), ['en', 'zh']);
       assert.equal(Object.keys(dicts.zh).length, Object.keys(dicts.en).length, 'locale key parity');
+      for (const key of Object.keys(dicts.zh)) assert.ok(key in dicts.en, `en is missing ${key}`);
       return () => {};
     },
     bind: () => t,
   },
+  get: (name) => (name === 'configForms' ? { get: () => form } : undefined),
   sidebarRightTabs: { register: (definition) => { tabTypes.push(definition); return () => {}; } },
   slots: {
     inject: (_name, callback) => { callback(); return () => {}; },
-    register: (options, component) => { surfaces.set(`${options.name}|${options.key ?? options.id}`, component); return () => {}; },
+    register: (options, component) => { surfaces.set(`${options.name}|${options.key ?? options.id}`, { options, component }); return () => {}; },
   },
   effect: (factory, label) => { labels.push(label); factory(); return () => {}; },
 };
@@ -73,10 +133,9 @@ assert.ok(tabTypes[0].guide.length >= 1, 'listed in the sidebar guide');
 assert.equal(surfaces.size, 3, 'tab body, tab title, header chip');
 assert.equal(labels.length, 6, 'dictionaries, styles, type, body, title, chip');
 
-const tab = surfaces.get('sidebar.right.pane.tab|dsh-whale-ledger');
-const title = surfaces.get('sidebar.right.pane.tab.title|dsh-whale-ledger');
-const chip = surfaces.get('conversation.session.header.utilities|dsh-whale-ledger');
-assert.ok(tab && title && chip, 'all three surfaces registered');
+const entry = surfaces.get('sidebar.right.pane.tab|dsh-whale-ledger');
+const title = surfaces.get('sidebar.right.pane.tab.title|dsh-whale-ledger').component;
+const chip = surfaces.get('conversation.session.header.utilities|dsh-whale-ledger').component;
 
 /** Flatten a stubbed element tree into its text nodes. */
 function text(node, out = []) {
@@ -90,45 +149,142 @@ function text(node, out = []) {
   return out;
 }
 
-const full = {
+/** Find one element by its React key. */
+function find(node, key) {
+  if (node === null || node === undefined || typeof node !== 'object') return undefined;
+  if (Array.isArray(node)) return node.map((child) => find(child, key)).find(Boolean);
+  if (node.props?.key === key) return node;
+  return find(node.children, key);
+}
+
+/** Mount the price card as a new instance (React would reset its hooks). */
+function mountCard(page) {
+  runtime.reset();
+  const element = find(page, 'prices');
+  return runtime.render(element.type, element.props);
+}
+
+/** Re-render the mounted card after an interaction. */
+function redraw(page) {
+  const element = find(page, 'prices');
+  return runtime.render(element.type, element.props);
+}
+
+const projections = {
   contextPressure: { pressureTokens: 57000, projectedTokens: 57600, contextWindow: 128000 },
   contextBreakdown: { systemTokens: 4200, toolsTokens: 8900, messageTokens: 44500 },
-  tokenUsage: { uncachedInputTokens: 200000, cacheReadTokens: 500000, cacheWriteTokens: 0, outputTokens: 50000 },
+  tokenUsage: { uncachedInputTokens: 250000, cacheReadTokens: 600000, cacheWriteTokens: 0, outputTokens: 60000 },
   sessionStats: { turns: 12, steps: 48, llmMs: 180000, toolMs: 45000, ttftMs: 1, ttftSteps: 1, decodeMs: 20000, decodeTokens: 50000 },
   modelSelection: { lastUsed: { provider: 'deepseek-account', model: 'deepseek-flash' }, next: null },
 };
-const renderTab = (projections) => text(tab({ useProjection: (key) => projections[key], t })).join(' | ');
+/** Two flash groups: 12 off-peak requests, then 5 at the peak rate. */
+const facts = {
+  requests: 17,
+  groups: [
+    { provider: 'deepseek-account', model: 'deepseek-flash', peak: false, hit: 500000, miss: 200000, out: 50000, requests: 12 },
+    { provider: 'deepseek-account', model: 'deepseek-flash', peak: true, hit: 100000, miss: 50000, out: 10000, requests: 5 },
+  ],
+};
 
-// --- flash pricing: 500K hit + 200K miss + 50K output = ¥0.410 / ¥0.820 ---
-const flashPage = renderTab(full);
-assert.match(flashPage, /45%/, 'context occupancy');
-assert.match(flashPage, /57\.6K \/ 128K/, 'context used / length');
-assert.match(flashPage, /128,000/, 'exact context length');
-assert.match(flashPage, /¥0\.410 – ¥0\.820/, 'off-peak and peak CNY range');
-assert.match(flashPage, /\$0\.0615 – \$0\.123/, 'off-peak and peak USD range');
-assert.match(flashPage, /deepseek-flash/, 'priced model row');
-assert.match(flashPage, /750,000/, 'session total tokens');
-assert.match(flashPage, /71\.4%/, 'cache hit rate');
+/** Render the tab through its registered inject face, like the renderer does. */
+function renderTab(extra = {}, settings = form) {
+  const values = { ...projections, ...extra };
+  const injected = entry.options.inject();
+  const page = runtime.render(entry.component, {
+    useProjection: (key) => values[key],
+    usePricing: (selector) => selector(injected.hooks.pricing.getSnapshot()),
+    priceForm: injected.priceForm,
+    t,
+  });
+  return { page, rendered: text(page).join(' | '), attrs: page.props, injected };
+}
 
-// --- pro tier: 500K hit + 200K miss + 50K output = ¥1.65 / ¥3.30 ---
-const proPage = renderTab({
-  ...full,
-  modelSelection: { lastUsed: { provider: 'deepseek-account', model: 'deepseek-v4-pro' }, next: null },
+// --- exact bill from facts: ¥0.41 off-peak + ¥0.184 at the peak rate ---
+const billed = renderTab({ whaleLedgerUsage: facts });
+assert.equal(billed.attrs['data-ledger-cost'], 'facts');
+assert.match(billed.rendered, /bill\.title/);
+assert.match(billed.rendered, /45%/, 'context occupancy');
+assert.match(billed.rendered, /¥0\.594\b/, 'exact CNY total');
+assert.match(billed.rendered, /\$0\.0891\b/, 'exact USD total');
+assert.match(billed.rendered, /bill\.requests\({"count":17}\)/);
+assert.match(billed.rendered, /bill\.offPeak/);
+assert.match(billed.rendered, /bill\.peak/);
+assert.doesNotMatch(billed.rendered, /cost\.fallback/, 'no estimate note when facts exist');
+
+// --- the user's own prices win, and carry no USD figure ---
+form.show({ prices: { '*flash*': { hit: 0.1, miss: 2, out: 8, peakFactor: 1 } } });
+const customPage = renderTab({ whaleLedgerUsage: facts });
+assert.match(customPage.rendered, /¥1\.04\b/, 'custom price, no peak surcharge');
+assert.doesNotMatch(customPage.rendered, /\$/, 'custom prices are CNY only');
+
+// --- a model nothing prices is reported, not guessed ---
+const unpriced = renderTab({
+  whaleLedgerUsage: {
+    requests: 1,
+    groups: [{ provider: 'x', model: 'mystery-model', peak: false, hit: 0, miss: 1000, out: 100, requests: 1 }],
+  },
 });
-assert.match(proPage, /¥1\.65 – ¥3\.30/, 'pro price tier');
+assert.match(unpriced.rendered, /bill\.unpriced/);
+assert.match(unpriced.rendered, /bill\.unpricedNote/);
 
-// --- no data yet, and an unpriced model ---
-assert.match(renderTab({}), /context\.empty/);
-assert.match(renderTab({ usage: undefined }), /cost\.empty/);
-const unknown = renderTab({
-  ...full,
-  modelSelection: { lastUsed: { provider: 'other', model: 'mystery-model' }, next: null },
-});
-assert.match(unknown, /cost\.unknownModel/, 'unpriced model says so instead of guessing');
+// --- without the Host facts the card falls back to the range estimate ---
+const estimated = renderTab();
+assert.equal(estimated.attrs['data-ledger-cost'], 'estimate');
+assert.match(estimated.rendered, /cost\.fallback/);
+assert.match(estimated.rendered, /¥0\.50[0-9]* – ¥1\.00[0-9]*/, 'off-peak to peak range');
 
-// --- title chip and header chip render without data ---
-title({ useProjection: (key) => full[key], t });
-chip({ sessionId: 'session-1', useProjection: (key) => full[key], openUsage: () => {}, t });
+// --- price editor: unchanged rows write nothing ---
+form.writes.length = 0;
+const edited = renderTab({ whaleLedgerUsage: facts });
+let card = mountCard(edited.page);
+assert.match(text(card).join(' | '), /price\.builtinRow/, 'built-in table shown');
+find(card, 'save').props.onClick();
+await new Promise((resolve) => setTimeout(resolve, 0));
+assert.deepEqual(form.writes, [], 'an unchanged table writes nothing');
+
+// --- editing one rate sends a single keyed set ---
+const hitInput = (function walk(node) {
+  if (node === null || node === undefined || typeof node !== 'object') return undefined;
+  if (Array.isArray(node)) return node.map(walk).find(Boolean);
+  if (node.type === 'input' && node.props?.value === '0.1') return node;
+  return walk(node.children);
+}(card));
+assert.ok(hitInput, 'hit input rendered for the saved row');
+hitInput.props.onChange({ target: { value: '0.2' } });
+card = redraw(edited.page);
+find(card, 'save').props.onClick();
+await new Promise((resolve) => setTimeout(resolve, 0));
+assert.deepEqual(form.writes, [[{ op: 'set', path: ['prices', '*flash*'], value: { hit: 0.2, miss: 2, out: 8, peakFactor: 1 } }]]);
+
+// --- removing a row sends an unset for its key ---
+form.writes.length = 0;
+form.show({ prices: { 'a-model': { hit: 1, miss: 2, out: 3, peakFactor: 1 } } });
+const removed = renderTab({ whaleLedgerUsage: facts });
+let removedCard = mountCard(removed.page);
+find(removedCard, 'remove').props.onClick();
+removedCard = redraw(removed.page);
+find(removedCard, 'save').props.onClick();
+await new Promise((resolve) => setTimeout(resolve, 0));
+assert.deepEqual(form.writes, [[{ op: 'unset', path: ['prices', 'a-model'] }]]);
+
+// --- an unusable row never reaches the Host ---
+form.writes.length = 0;
+form.show({ prices: { bad: { hit: -1, miss: 1, out: 1, peakFactor: 1 } } });
+const brokenPage = renderTab({ whaleLedgerUsage: facts });
+const brokenCard = mountCard(brokenPage.page);
+find(brokenCard, 'save').props.onClick();
+await new Promise((resolve) => setTimeout(resolve, 0));
+assert.deepEqual(form.writes, [], 'invalid prices are not written');
+
+// --- no settings form: the card says so instead of breaking ---
+form.show({ status: 'unavailable', writable: false });
+const none = renderTab({ whaleLedgerUsage: facts });
+const noneCard = mountCard(none.page);
+assert.match(text(noneCard).join(' | '), /price\.unavailable/);
+
+// --- title chip and header chip render with and without data ---
+title({ useProjection: (key) => projections[key], t });
+chip({ sessionId: 'session-1', useProjection: (key) => projections[key], openUsage: () => {}, t });
 chip({ sessionId: 'session-1', useProjection: () => undefined, openUsage: () => {}, t });
 
-console.log('鲸账 smoke test: ok');
+console.log('鲸账 client smoke test: ok');

@@ -13,7 +13,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Install the optional schema dependencies
+        run: npm install --no-audit --no-fund
       - name: Syntax check
-        run: node --check client.js
-      - name: Smoke test
-        run: node test/smoke.mjs
+        run: node --check client.js && node --check host.js && node --check fold.js
+      - name: Tests
+        run: npm test

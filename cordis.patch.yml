@@ -1,6 +1,7 @@
-# 鲸账 bundle patch: one client-only plugin row.
-# The browser half is discovered through the package.json dsh.client declaration;
-# the host half is an empty apply so the row exists in the host Loader too.
+# 鲸账 bundle patch: one client-and-host row.
+# The row id is a label: it names the settings namespace and, because a new
+# Loader entry imports a fresh module URL, it is what lets an update activate
+# the Host half without restarting the whole harness.
 - insert:
-    - id: dsh-whale-ledger
+    - id: dsh-whale-ledger-host
       name: 'dsh-whale-ledger'
