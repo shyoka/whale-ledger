@@ -151,6 +151,12 @@ WHALE_LEDGER_LOG=/path/to/session.jsonl node test/fold.test.mjs
 - Host 半没就绪时（未安装/未加载），费用卡片自动退回「按会话总量估算」并明确标注。
 - 没有截图：GUI 需要 `dsh web` 打印的带 token 链接，插件本身不含界面图。
 
+## 贡献者
+
+- [shyoka](https://github.com/shyoka) — 项目作者与维护者
+- **DeepSeek** — AI 协作：设计与编码
+- **MiniMax** — AI 协作：设计与编码
+
 ## License
 
 MIT
